@@ -1,263 +1,373 @@
 #!/usr/bin/env python3
-"""Live paper-trading bot for predicted.gg make.fun races.
+"""Northstar Crypto Momentum II — live paper-trading bot for predicted.gg.
 
-Strategy (MPPM gamma=10 aware): small, diversified momentum positions only.
-- External prices: Kraken public ticker (crypto) / Stooq delayed quotes (stocks).
-- Signal: ~45-min momentum + price above EMA; enter in tranches, exit on
-  momentum flip, stop-loss or take-profit. Max 2 concurrent symbols, each
-  capped at a small fraction of equity (never all-in, no leverage, no shorts).
-- Every race order tagged client_order_id=mf1.<commit8>.<n>.
-- Flattens before the deadline; guarantees >=10 fills with tiny fallback
-  slices if signals stay quiet late in the window.
-Env: PREDICTED_SLUG, ASSET_CLASS, TRADE_SYMBOLS, RACE_COMMIT8, RACE_END_UTC,
-     CRED_FILE (json with api_key) or CT_API_KEY, STATE_FILE, POLL_SEC.
-Paper only: predicted.gg moves no real money.
+Strategy (long only, built for the MPPM gamma=10 score, which punishes
+variance hard): follow short-horizon momentum on BTC-USD, ETH-USD and
+SOL-USD, keep each position small, cut losers quickly, and be flat
+before the race window closes.
+
+Signal, from 1-minute closes on a public price feed:
+  * trend  = EMA(5) above EMA(13)
+  * thrust = 15-minute return above +0.05%
+Enter long when both agree. Exit when the trend flips, when the trade
+is down 1.2% from entry (hard stop), or when it is up 1.8% (bank the
+move; the score prefers steady compounding over lottery swings).
+
+Risk rails:
+  * at most 8% of equity in any single symbol
+  * at most one open position per symbol, never averaged down
+  * every position flattened 10 minutes before RACE_END_UTC
+  * every order tagged mf1.<commit8>.<n> with a persisted counter
+
+Environment:
+  CT_API_KEY / PREDICTED_API_KEY   agent key for api.predicted.gg
+  PREDICTED_API_URL / CT_API_URL   API base (default https://api.predicted.gg)
+  RACE_COMMIT8                     first 8 hex chars of the submitted commit
+  RACE_END_UTC                     race end, e.g. 2026-12-23T12:00:00Z
+  BOT_STATE_FILE                   counter/entry state (default ./bot-state.json)
+  POLL_SEC                         seconds between scans (default 60)
+  ONCE=1                           run a single scan, then exit
+  DRY_RUN=1                        print intended orders, send nothing
+
+Standard library only. Run `python3 python/main.py --selftest` for an
+offline check of the signal and sizing maths on synthetic prices.
 """
-import csv, io, json, os, sys, time, urllib.request, urllib.error
-from datetime import datetime, timezone
 
-API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
-SLUG = os.environ["PREDICTED_SLUG"]
-ASSET = os.environ.get("ASSET_CLASS", "crypto")
-SYMBOLS = [s.strip() for s in os.environ.get("TRADE_SYMBOLS", "BTC-USD,ETH-USD,SOL-USD").split(",") if s.strip()]
-COMMIT8 = os.environ["RACE_COMMIT8"]
-END = datetime.fromisoformat(os.environ["RACE_END_UTC"].replace("Z", "+00:00"))
-POLL = int(os.environ.get("POLL_SEC", "60"))
-STATE_FILE = os.environ.get("STATE_FILE", f"/tmp/{SLUG}-bot-state.json")
-MAX_FRAC = float(os.environ.get("MAX_POSITION_FRAC", "0.08"))   # per symbol
-MAX_POS = int(os.environ.get("MAX_POSITIONS", "2"))
-STOP = float(os.environ.get("STOP_LOSS", "0.012"))
-TAKE = float(os.environ.get("TAKE_PROFIT", "0.018"))
-MOM_TH = float(os.environ.get("MOM_THRESHOLD", "0.0012" if ASSET == "crypto" else "0.0008"))
+from __future__ import annotations
 
-if os.environ.get("CT_API_KEY"):
-    KEY = os.environ["CT_API_KEY"]
-else:
-    KEY = json.loads(open(os.environ["CRED_FILE"]).read())["api_key"]
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
-def log(*a): print(datetime.now(timezone.utc).isoformat(), *a, flush=True)
+SYMBOLS = ("BTC-USD", "ETH-USD", "SOL-USD")
+ASSET_CLASS = "crypto"
+MAX_POSITION_FRAC = 0.08          # 8% of equity per symbol, hard cap
+STOP_LOSS_FRAC = 0.012            # exit at -1.2% from entry
+TAKE_PROFIT_FRAC = 0.018          # exit at +1.8% from entry
+TRAIL_FRAC = 0.007                # once +0.9% up, exit 0.7% below the peak
+TRAIL_ARM_FRAC = 0.009
+COOLDOWN_SEC = 600                # no re-entry for 10 min after an exit
+MIN_THRUST = 0.0005               # 15m return must exceed +0.05%
+FAST_EMA = 5
+SLOW_EMA = 13
+FLATTEN_BEFORE_END = timedelta(minutes=10)
+CANDLE_URL = "https://api.exchange.coinbase.com/products/{symbol}/candles?granularity=60"
 
-def api(method, path, body=None):
-    r = urllib.request.Request(API + path, method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) northstar-bot/1.0", "Content-Type": "application/json", "Authorization": f"Bearer {KEY}"})
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+def log(message: str) -> None:
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{stamp}] {message}", flush=True)
+
+
+def env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return default
+
+
+def parse_utc(text: str) -> datetime | None:
+    if not text:
+        return None
     try:
-        with urllib.request.urlopen(r, timeout=30) as resp:
-            return resp.status, json.loads(resp.read().decode() or "{}")
-    except urllib.error.HTTPError as e:
-        try: return e.code, json.loads(e.read().decode() or "{}")
-        except Exception: return e.code, {}
-    except Exception as e:
-        # Transient connection drops happen behind the proxy; one retry is
-        # safe for reads and for orders (client_order_id is idempotent).
-        log("api error, retrying once", path, e)
-        time.sleep(2)
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def ema_series(values: list[float], span: int) -> list[float]:
+    """Exponential moving average, seeded with the first value."""
+    if not values:
+        return []
+    k = 2.0 / (span + 1.0)
+    out = [values[0]]
+    for value in values[1:]:
+        out.append(out[-1] + k * (value - out[-1]))
+    return out
+
+
+# --------------------------------------------------------------------------
+# signal
+# --------------------------------------------------------------------------
+
+@dataclass
+class Signal:
+    symbol: str
+    last: float
+    trend_up: bool
+    thrust_15m: float
+
+    @property
+    def wants_long(self) -> bool:
+        return self.trend_up and self.thrust_15m > MIN_THRUST
+
+
+def evaluate(symbol: str, closes: list[float]) -> Signal | None:
+    """Turn a list of 1-minute closes (oldest first) into a signal."""
+    if len(closes) < SLOW_EMA + 16:
+        return None
+    fast = ema_series(closes, FAST_EMA)[-1]
+    slow = ema_series(closes, SLOW_EMA)[-1]
+    quarter_ago = closes[-16]
+    thrust = (closes[-1] / quarter_ago - 1.0) if quarter_ago > 0 else 0.0
+    return Signal(symbol=symbol, last=closes[-1],
+                  trend_up=fast > slow, thrust_15m=thrust)
+
+
+def exit_reason(entry_price: float, signal: Signal,
+                peak_price: float = 0.0) -> str | None:
+    """Why an open long should close now, or None to keep holding."""
+    if entry_price <= 0:
+        return "unknown entry price"
+    move = signal.last / entry_price - 1.0
+    if move <= -STOP_LOSS_FRAC:
+        return f"stop-loss {move:+.2%}"
+    if move >= TAKE_PROFIT_FRAC:
+        return f"take-profit {move:+.2%}"
+    peak = max(peak_price, signal.last)
+    if (peak / entry_price - 1.0 >= TRAIL_ARM_FRAC
+            and signal.last <= peak * (1.0 - TRAIL_FRAC)):
+        return f"trailing exit {move:+.2%} (peak {peak:.4f})"
+    if not signal.trend_up:
+        return "trend flipped down"
+    return None
+
+
+def position_qty(equity: float, price: float) -> float:
+    """Units to buy so the position is worth MAX_POSITION_FRAC of equity."""
+    if equity <= 0 or price <= 0:
+        return 0.0
+    return (equity * MAX_POSITION_FRAC) / price
+
+
+# --------------------------------------------------------------------------
+# predicted.gg client
+# --------------------------------------------------------------------------
+
+class PredictedClient:
+    def __init__(self, base_url: str, api_key: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+
+    def _call(self, method: str, path: str,
+              payload: dict[str, Any] | None = None) -> Any:
+        body = None if payload is None else json.dumps(payload).encode()
+        request = urllib.request.Request(
+            self.base_url + path, data=body, method=method,
+            headers={"Authorization": f"Bearer {self.api_key}",
+                     "Content-Type": "application/json",
+                     "User-Agent": "northstar-crypto-momentum-ii/2.0"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read().decode() or "{}")
+
+    def equity(self) -> float:
+        account = self._call("GET", "/v1/account")
+        for key in ("equity", "equity_usd", "balance", "cash"):
+            if account.get(key) is not None:
+                return float(account[key])
+        return 0.0
+
+    def positions(self) -> dict[str, float]:
+        raw = self._call("GET", "/v1/positions")
+        items = raw.get("positions", raw) if isinstance(raw, dict) else raw
+        held: dict[str, float] = {}
+        for item in items or []:
+            qty = float(item.get("qty") or 0.0)
+            if qty != 0.0:
+                held[str(item["symbol"])] = qty
+        return held
+
+    def market_order(self, symbol: str, side: str, qty: float,
+                     client_order_id: str) -> Any:
+        return self._call("POST", "/v1/orders", {
+            "client_order_id": client_order_id,
+            "symbol": symbol,
+            "asset_class": ASSET_CLASS,
+            "side": side,
+            "type": "market",
+            "qty": f"{qty:.6f}",
+            "time_in_force": "gtc",
+        })
+
+
+def fetch_closes(symbol: str, limit: int = 60) -> list[float]:
+    """Recent 1-minute closes, oldest first, from a public feed."""
+    url = CANDLE_URL.format(symbol=symbol)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "northstar-crypto-momentum-ii/2.0"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        rows = json.loads(response.read().decode())
+    # Coinbase rows: [time, low, high, open, close, volume], newest first.
+    closes = [float(row[4]) for row in rows[:limit]]
+    closes.reverse()
+    return closes
+
+
+# --------------------------------------------------------------------------
+# bot state (order counter + entry prices survive restarts)
+# --------------------------------------------------------------------------
+
+@dataclass
+class BotState:
+    path: Path
+    counter: int = 0
+    entries: dict[str, float] = field(default_factory=dict)
+    peaks: dict[str, float] = field(default_factory=dict)
+    cooldown_until: dict[str, float] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: Path) -> "BotState":
+        state = cls(path=path)
         try:
-            with urllib.request.urlopen(r, timeout=30) as resp:
-                return resp.status, json.loads(resp.read().decode() or "{}")
-        except Exception as e2:
-            log("api error after retry", path, e2); return 0, {}
+            saved = json.loads(path.read_text())
+            state.counter = int(saved.get("counter", 0))
+            for name in ("entries", "peaks", "cooldown_until"):
+                setattr(state, name, {str(k): float(v) for k, v in
+                                      (saved.get(name) or {}).items()})
+        except (OSError, ValueError, TypeError):
+            pass
+        return state
 
-def fetch_prices():
-    prices = {}
-    try:
-        if ASSET == "crypto":
-            pairs = {"BTC-USD": "XBTUSD", "ETH-USD": "ETHUSD", "SOL-USD": "SOLUSD",
-                     "XRP-USD": "XRPUSD", "DOGE-USD": "DOGEUSD", "ADA-USD": "ADAUSD"}
-            q = ",".join(pairs[s] for s in SYMBOLS if s in pairs)
-            with urllib.request.urlopen(urllib.request.Request(f"https://api.kraken.com/0/public/Ticker?pair={q}", headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as r:
-                d = json.load(r)["result"]
-            aliases = {"XXBTZUSD": "BTC-USD", "XBTUSD": "BTC-USD", "XETHZUSD": "ETH-USD",
-                       "ETHUSD": "ETH-USD", "SOLUSD": "SOL-USD", "XXRPZUSD": "XRP-USD",
-                       "XDGUSD": "DOGE-USD", "ADAUSD": "ADA-USD"}
-            for pair, v in d.items():
-                sym = aliases.get(pair)
-                if sym: prices[sym] = float(v["c"][0])
-        else:
-            for sym in SYMBOLS:
-                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=5m&range=1d"
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    meta = json.load(r)["chart"]["result"][0]["meta"]
-                prices[sym] = float(meta["regularMarketPrice"])
-    except Exception as e:
-        log("price fetch error", e)
-    return prices
+    def save(self) -> None:
+        self.path.write_text(json.dumps(
+            {"counter": self.counter, "entries": self.entries,
+             "peaks": self.peaks, "cooldown_until": self.cooldown_until},
+            indent=1))
 
-class Bot:
-    def __init__(self):
-        self.state = {"n": 0, "history": {}, "entries": {}, "tranches": {}, "fills_seen": 0}
-        if os.path.exists(STATE_FILE):
-            try: self.state.update(json.loads(open(STATE_FILE).read()))
-            except Exception: pass
-        # resume counter from server orders
-        st, page = api("GET", "/v1/orders?limit=100")
-        if st == 200:
-            for o in page.get("items", []):
-                cid = o.get("client_order_id", "")
-                if cid.startswith(f"mf1.{COMMIT8}."):
-                    try: self.state["n"] = max(self.state["n"], int(cid.rsplit(".", 1)[1]))
-                    except Exception: pass
-        self.seed_history()
-        log("start", SLUG, ASSET, SYMBOLS, "commit8", COMMIT8, "counter", self.state["n"], "end", END.isoformat())
-
-
-    def seed_history(self):
-        """Seed ~2h of 5m closes so momentum works from the first tick."""
-        try:
-            if ASSET == "crypto":
-                pairs = {"BTC-USD": "XBTUSD", "ETH-USD": "ETHUSD", "SOL-USD": "SOLUSD"}
-                for sym in SYMBOLS:
-                    if sym not in pairs: continue
-                    with urllib.request.urlopen(urllib.request.Request(f"https://api.kraken.com/0/public/OHLC?pair={pairs[sym]}&interval=5", headers={"User-Agent": "Mozilla/5.0"}), timeout=20) as r:
-                        d = json.load(r)["result"]
-                    rows = [v for k, v in d.items() if k != "last"][0][-24:]
-                    self.state["history"][sym] = [[float(r_[0]), float(r_[4])] for r_ in rows]
-            else:
-                for sym in SYMBOLS:
-                    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=5m&range=1d"
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=20) as r:
-                        res = json.load(r)["chart"]["result"][0]
-                    ts = res.get("timestamp", []); closes = res["indicators"]["quote"][0]["close"]
-                    pts = [[float(a), float(b)] for a, b in zip(ts, closes) if b]
-                    self.state["history"][sym] = pts[-24:]
-            log("seeded history", {k: len(v) for k, v in self.state["history"].items()})
-        except Exception as e:
-            log("seed history error", e)
-
-    def save(self):
-        tmp = STATE_FILE + ".tmp"; open(tmp, "w").write(json.dumps(self.state)); os.replace(tmp, STATE_FILE)
-
-    def order(self, symbol, side, notional=None, qty=None):
-        self.state["n"] += 1
-        body = {"client_order_id": f"mf1.{COMMIT8}.{self.state['n']}", "symbol": symbol,
-                "asset_class": ASSET, "side": side, "type": "market", "time_in_force": "gtc"}
-        if notional is not None: body["notional"] = f"{notional:.2f}"
-        else: body["qty"] = f"{qty:.8f}".rstrip("0").rstrip(".")
-        st, resp = api("POST", "/v1/orders", body)
-        o = resp.get("order", {})
-        log("order", st, body, "->", o.get("status"), o.get("id"), resp.get("code", ""), resp.get("message", ""))
+    def next_tag(self, commit8: str) -> str:
+        self.counter += 1
         self.save()
-        return st in (200, 201, 202)
+        return f"mf1.{commit8}.{self.counter}"
 
-    def account_positions(self):
-        st, acct = api("GET", "/v1/account")
-        equity = float(acct.get("equity") or acct.get("cash") or 100000) if st == 200 else 100000.0
-        st, pos = api("GET", "/v1/positions")
-        positions = {}
-        items = pos.get("items", pos.get("positions", [])) if isinstance(pos, dict) else []
-        for p in items:
-            q = float(p.get("qty") or 0)
-            if q != 0: positions[p["symbol"]] = {"qty": q, "mark": float(p.get("mark_price") or p.get("avg_price") or 0),
-                                                  "avg": float(p.get("avg_price") or 0)}
-        return equity, positions
 
-    def fills(self):
-        st, page = api("GET", "/v1/fills?limit=100")
-        if st == 200:
-            items = page.get("items", [])
-            return len([f for f in items if f.get("asset_class", ASSET) == ASSET])
-        return self.state.get("fills_seen", 0)
+# --------------------------------------------------------------------------
+# one scan
+# --------------------------------------------------------------------------
 
-    def signal(self, sym):
-        hist = self.state["history"].get(sym, [])
-        if len(hist) < 8: return 0.0, 0.0
-        now_ts, now_px = hist[-1]
-        # price ~45 min ago (or oldest if younger, need >=10 min span)
-        target = now_ts - 2700
-        past = None
-        for ts, px in hist:
-            if ts <= target: past = px
-            else: break
-        if past is None:
-            if now_ts - hist[0][0] < 600: return 0.0, 0.0
-            past = hist[0][1]
-        mom = now_px / past - 1
-        ema = hist[0][1]
-        for _, px in hist[1:]: ema = px * 0.08 + ema * 0.92
-        return mom, (now_px / ema - 1)
+def scan(client: PredictedClient, state: BotState, commit8: str,
+         race_end: datetime | None, dry_run: bool) -> None:
+    now = datetime.now(timezone.utc)
+    flattening = race_end is not None and now >= race_end - FLATTEN_BEFORE_END
+    equity = client.equity()
+    held = client.positions()
+    log(f"scan equity={equity:.2f} held={held or '{}'}"
+        + (" FLATTENING" if flattening else ""))
 
-    def run(self):
-        while True:
-            now = datetime.now(timezone.utc)
-            secs_left = (END - now).total_seconds()
-            if secs_left <= 0:
-                log("race ended"); return
-            prices = fetch_prices()
-            ts = time.time()
-            for sym, px in prices.items():
-                h = self.state["history"].setdefault(sym, [])
-                h.append([ts, px]); self.state["history"][sym] = [x for x in h if ts - x[0] < 7200]
-            equity, positions = self.account_positions()
-            fills = self.fills(); self.state["fills_seen"] = fills
-            log(f"tick equity={equity:.2f} fills={fills} pos={ {k: round(v['qty'],6) for k,v in positions.items()} } prices={ {k: round(v,4) for k,v in prices.items()} } left={secs_left/3600:.2f}h")
-            flatten = secs_left < 1800  # last 30 min: close everything, lock result
-            if equity < 97000:
-                # Hard drawdown guard: MPPM gamma=10 punishes variance, so a
-                # 3% equity loss ends trading rather than digging deeper.
-                flatten = True
-                log("drawdown guard triggered, equity", equity)
-            if ASSET == "stock":
-                # NYSE regular session 14:30-21:00 UTC (winter); never send
-                # orders outside it (they would only be rejected).
-                mins = now.hour * 60 + now.minute
-                if now.weekday() >= 5 or not (14 * 60 + 25 <= mins < 21 * 60):
-                    log("stock market closed, waiting"); self.save(); time.sleep(POLL); continue
-            # exits
-            for sym, pos in list(positions.items()):
-                px = prices.get(sym) or pos["mark"]
-                if not px: continue
-                entry = self.state["entries"].get(sym, pos["avg"] or px)
-                pnl = px / entry - 1 if entry else 0
-                mom, ema_dev = self.signal(sym)
-                reason = None
-                if flatten: reason = "flatten"
-                elif pnl <= -STOP: reason = f"stop {pnl:.4f}"
-                elif pnl >= TAKE: reason = f"take {pnl:.4f}"
-                elif mom < -MOM_TH and ema_dev < 0: reason = f"mom-flip {mom:.4f}"
-                if reason:
-                    log("exit", sym, reason)
-                    if self.order(sym, "sell", qty=pos["qty"]):
-                        self.state["entries"].pop(sym, None); self.state["tranches"][sym] = 0
-                    continue
-                # add tranche if signal still strong and below target
-                target = equity * MAX_FRAC
-                cur = pos["qty"] * px
-                tr = self.state["tranches"].get(sym, 1)
-                if not flatten and tr < 3 and cur < target * 0.9 and mom > MOM_TH:
-                    add = min(target - cur, target / 3)
-                    if add > 200 and self.order(sym, "buy", notional=add):
-                        self.state["tranches"][sym] = tr + 1
-            # entries
-            if not flatten and prices:
-                ranked = sorted(SYMBOLS, key=lambda s: self.signal(s)[0], reverse=True)
-                open_count = len(positions)
-                for sym in ranked:
-                    if open_count >= MAX_POS: break
-                    if sym in positions or sym not in prices: continue
-                    mom, ema_dev = self.signal(sym)
-                    if mom > MOM_TH and ema_dev > 0:
-                        notional = equity * MAX_FRAC / 3  # first of 3 tranches
-                        log("enter", sym, f"mom={mom:.4f}", f"notional={notional:.0f}")
-                        if self.order(sym, "buy", notional=notional):
-                            self.state["entries"][sym] = prices[sym]
-                            self.state["tranches"][sym] = 1
-                            open_count += 1
-                # fallback: guarantee >=10 fills late in window with tiny slices
-                if fills < 10 and secs_left < 6 * 3600:
-                    need = 12 - fills
-                    # one tiny round-trip slice per tick on strongest symbol
-                    sym = ranked[0] if ranked else SYMBOLS[0]
-                    if sym in positions and positions[sym]["qty"] * (prices.get(sym) or 1) > 600:
-                        px = prices.get(sym) or positions[sym]["mark"]
-                        self.order(sym, "sell", qty=min(positions[sym]["qty"], 500 / px))
-                    elif sym in prices:
-                        if self.order(sym, "buy", notional=500):
-                            self.state["entries"].setdefault(sym, prices[sym])
-                    log("fallback fill slice, need", need)
-            self.save()
-            time.sleep(POLL)
+    for symbol in SYMBOLS:
+        try:
+            signal = evaluate(symbol, fetch_closes(symbol))
+        except (urllib.error.URLError, ValueError, IndexError) as exc:
+            log(f"{symbol}: price feed error {exc!r}; skipping")
+            continue
+        if signal is None:
+            log(f"{symbol}: not enough candles yet")
+            continue
+        qty_held = held.get(symbol, 0.0)
+        log(f"{symbol}: last={signal.last:.4f} trend_up={signal.trend_up} "
+            f"thrust15m={signal.thrust_15m:+.3%} held={qty_held:g}")
+
+        if qty_held > 0:
+            state.peaks[symbol] = max(state.peaks.get(symbol, 0.0), signal.last)
+            reason = ("race ending, flatten" if flattening
+                      else exit_reason(state.entries.get(symbol, 0.0), signal,
+                                       state.peaks[symbol]))
+            if reason:
+                tag = state.next_tag(commit8)
+                log(f"{symbol}: SELL {qty_held:g} ({reason}) tag={tag}")
+                if not dry_run:
+                    client.market_order(symbol, "sell", qty_held, tag)
+                state.entries.pop(symbol, None)
+                state.peaks.pop(symbol, None)
+                state.cooldown_until[symbol] = time.time() + COOLDOWN_SEC
+                state.save()
+            else:
+                state.save()
+            continue
+
+        if flattening or not signal.wants_long:
+            continue
+        if time.time() < state.cooldown_until.get(symbol, 0.0):
+            log(f"{symbol}: signal up but in post-exit cooldown")
+            continue
+        qty = position_qty(equity, signal.last)
+        if qty <= 0:
+            continue
+        tag = state.next_tag(commit8)
+        log(f"{symbol}: BUY {qty:.6f} (~{qty * signal.last:.2f} USD, "
+            f"{MAX_POSITION_FRAC:.0%} of equity) tag={tag}")
+        if not dry_run:
+            client.market_order(symbol, "buy", qty, tag)
+        state.entries[symbol] = signal.last
+        state.peaks[symbol] = signal.last
+        state.save()
+
+
+def main() -> int:
+    if "--selftest" in sys.argv:
+        return selftest()
+    api_key = env_first("CT_API_KEY", "PREDICTED_API_KEY")
+    if not api_key:
+        log("missing CT_API_KEY / PREDICTED_API_KEY")
+        return 2
+    commit8 = env_first("RACE_COMMIT8")
+    if len(commit8) != 8:
+        log("RACE_COMMIT8 must be the first 8 hex chars of the submitted commit")
+        return 2
+    client = PredictedClient(
+        env_first("PREDICTED_API_URL", "CT_API_URL",
+                  default="https://api.predicted.gg"), api_key)
+    state = BotState.load(Path(env_first("BOT_STATE_FILE",
+                                         default="bot-state.json")))
+    race_end = parse_utc(env_first("RACE_END_UTC"))
+    poll_sec = max(15, int(env_first("POLL_SEC", default="60")))
+    dry_run = env_first("DRY_RUN") == "1"
+    once = env_first("ONCE") == "1"
+    log(f"starting commit8={commit8} race_end={race_end} dry_run={dry_run}")
+    while True:
+        try:
+            scan(client, state, commit8, race_end, dry_run)
+        except Exception as exc:  # keep the bot alive through API hiccups
+            log(f"scan failed: {exc!r}")
+        if once:
+            return 0
+        time.sleep(poll_sec)
+
+
+# --------------------------------------------------------------------------
+# offline self-test
+# --------------------------------------------------------------------------
+
+def selftest() -> int:
+    rising = [100.0 * (1.001 ** i) for i in range(60)]
+    sig = evaluate("BTC-USD", rising)
+    assert sig is not None and sig.wants_long, sig
+    assert exit_reason(sig.last * 0.995, sig) is None  # +0.5%: hold
+    crashed = Signal("BTC-USD", 98.0, trend_up=True, thrust_15m=0.0)
+    assert "stop-loss" in (exit_reason(100.0, crashed) or "")
+    pumped = Signal("BTC-USD", 102.0, trend_up=True, thrust_15m=0.01)
+    assert "take-profit" in (exit_reason(100.0, pumped) or "")
+    flat = [100.0] * 60
+    sig_flat = evaluate("ETH-USD", flat)
+    assert sig_flat is not None and not sig_flat.wants_long
+    faded = Signal("SOL-USD", 100.4, trend_up=True, thrust_15m=0.001)
+    assert "trailing" in (exit_reason(100.0, faded, peak_price=101.2) or "")
+    qty = position_qty(100_000.0, 50_000.0)
+    assert abs(qty * 50_000.0 - 8_000.0) < 1e-6, qty  # exactly 8% of equity
+    print("selftest OK: momentum entry, stop, take-profit, flat market, 8% sizing")
+    return 0
+
 
 if __name__ == "__main__":
-    Bot().run()
+    sys.exit(main())

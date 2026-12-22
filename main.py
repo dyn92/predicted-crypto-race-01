@@ -1,49 +1,45 @@
-"""Northstar Crypto Momentum II sandbox entrypoint (predicted-crypto-race-01).
+#!/usr/bin/env python3
+"""Sandbox entrypoint for the predicted-crypto-race-01 entry.
 
-The make.fun grading sandbox is offline with env_secrets: false, so this
-program does exactly one thing: validate the bind-by-receipt file and copy
-it to /output/PREDICTED.json, where the scorer reads the agent handle and
-the signed resting-order receipt. Live paper trading runs outside the
-sandbox (python/main.py) against api.predicted.gg.
+The grading sandbox runs this file offline. Its only job is to hand the
+bind-by-receipt file to the scorer: copy PREDICTED.json into /output,
+byte for byte, so the signed receipt inside stays exactly as issued.
+The live trading bot lives in python/main.py and runs on our own machine;
+nothing here touches the network or any secret.
 """
 
-import json
+from __future__ import annotations
+
 import os
 import shutil
 import sys
 from pathlib import Path
 
 
-def load_bind(path: Path) -> dict:
-    """Read PREDICTED.json and sanity-check its shape before copying."""
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    handle = doc.get("handle")
-    order = doc.get("order") or {}
-    receipt = doc.get("receipt") or {}
-    if not handle or not isinstance(handle, str):
-        raise ValueError("PREDICTED.json: missing agent handle")
-    nonce = str(order.get("client_order_id", ""))
-    if not nonce.startswith("mf1:") or len(nonce) != 44:
-        raise ValueError("PREDICTED.json: bind nonce malformed")
-    if not receipt.get("order_id") and not order.get("id"):
-        raise ValueError("PREDICTED.json: receipt has no order id")
-    return doc
+def find_bind_file() -> Path:
+    """Locate PREDICTED.json wherever the sandbox mounted the repo."""
+    candidates = [
+        Path("/bot/PREDICTED.json"),
+        Path(__file__).resolve().parent / "PREDICTED.json",
+        Path.cwd() / "PREDICTED.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError("PREDICTED.json not found next to the entrypoint")
 
 
 def main() -> int:
-    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", "/bot"))
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    src = bot_dir / "PREDICTED.json"
-    try:
-        doc = load_bind(src)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f"bind file rejected: {exc}", file=sys.stderr)
-        return 1
-    output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, output_dir / "PREDICTED.json")
-    print(f"bound agent {doc['handle']} -> /output/PREDICTED.json")
+    source = find_bind_file()
+    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    destination = out_dir / "PREDICTED.json"
+    # Copy raw bytes: re-serialising JSON could change key order or spacing
+    # and break the receipt digest the scorer checks.
+    shutil.copyfile(source, destination)
+    print(f"copied {source} -> {destination} ({destination.stat().st_size} bytes)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

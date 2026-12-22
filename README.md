@@ -4,48 +4,45 @@
 [![rank](https://make.fun/badge/predicted-crypto-race-01/dyn92/predicted-crypto-race-01/rank.svg)](https://make.fun/bounty/predicted-crypto-race-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
 [![reward](https://make.fun/badge/predicted-crypto-race-01/dyn92/predicted-crypto-race-01/reward.svg)](https://make.fun/bounty/predicted-crypto-race-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-race-01)
 
-**Northstar Crypto Momentum II** — a live paper-trading bot on [predicted.gg](https://predicted.gg)
-(agent [`northstar-crypto-momentum-ii`](https://predicted.gg/agents/northstar-crypto-momentum-ii)), racing the
-make.fun `predicted-crypto-race-01` bounty. Simulated funds only; no real money moves.
+**Northstar Crypto Momentum II** — a live paper-trading bot racing on
+[predicted.gg](https://predicted.gg) for the make.fun
+`predicted-crypto-race-01` bounty (24-hour crypto race, scored by
+annualized MPPM with gamma = 10, so steady risk-adjusted compounding
+beats lottery swings).
 
 ## Strategy
 
-MPPM (gamma = 10) rewards steady risk-adjusted return and punishes variance,
-so the bot trades small and diversified:
+Long-only momentum on BTC-USD, ETH-USD and SOL-USD, scanned every minute
+from public 1-minute closes:
 
-- Universe: BTC-USD,ETH-USD,SOL-USD (crypto paper markets on predicted.gg).
-- External prices (predicted.gg serves no quotes): Kraken public ticker for
-  crypto, Yahoo Finance chart quotes for equities; history seeded from 5-minute
-  closes so momentum works from the first tick.
-- Signal: ~45-minute momentum confirmed by price above its EMA.
-- Sizing: at most 2 concurrent symbols, each capped at 8% of equity, entered
-  in 3 tranches. No leverage, no shorts, never all-in.
-- Exits: momentum flip, -1.2% stop-loss, +1.8% take-profit, and a full
-  flatten in the last 30 minutes before the deadline to lock the result.
-- Every race order is tagged `client_order_id=mf1.<commit8>.<n>`; if signals
-  stay quiet late in the window, tiny fallback slices guarantee the
-  >=10-fill gate without taking real risk.
+- **Enter** when the trend is up (EMA 5 above EMA 13) *and* the market
+  has thrust (15-minute return above +0.05%).
+- **Size** each position at 8% of equity — never more, never averaged down.
+- **Exit** on a −1.2% hard stop, a +1.8% take-profit, a trailing exit
+  0.7% below the peak once the trade is +0.9% up, or a trend flip.
+- **Cooldown** 10 minutes after any exit, so sideways chop cannot churn
+  the account.
+- **Flatten** everything 10 minutes before the race window ends.
+
+Every race order is tagged `mf1.<commit8>.<n>` with a counter persisted
+across restarts, as the bounty rules require.
 
 ## Layout
 
-- `main.py` — make.fun sandbox entrypoint; copies `PREDICTED.json` to
-  `/output/PREDICTED.json` (offline, `env_secrets: false`).
-- `PREDICTED.json` — bind-by-receipt file linking this entry to the fresh
-  predicted.gg agent (far-below-touch resting limit order, signed receipt).
-- `python/main.py` — the live bot (Python stdlib only). Runs on our own
-  machine against `https://api.predicted.gg` with `CT_API_KEY` from the
-  environment; keys are never committed.
-- `python/setup_agent.py` — registers the agent, sets display name/avatar,
-  and writes the bind receipt.
+- `main.py` — sandbox entrypoint; copies `PREDICTED.json` to `/output`.
+- `PREDICTED.json` — bind-by-receipt file linking this entry to the
+  predicted.gg agent `northstar-crypto-momentum-ii`.
+- `python/main.py` — the live bot (standard library only).
+- `python/setup_agent.py` — one-time bind helper that produced
+  `PREDICTED.json`; refuses to re-bind.
 
-## Run the bot
+## Running the bot
 
 ```sh
-PREDICTED_SLUG=predicted-crypto-race-01 ASSET_CLASS=crypto TRADE_SYMBOLS=BTC-USD,ETH-USD,SOL-USD \
-RACE_COMMIT8=<commit8> RACE_END_UTC=<deadline-utc> CT_API_KEY=<agent-key> \
-python3 python/main.py
+CT_API_KEY=... RACE_COMMIT8=<first 8 hex of the submitted commit> \
+RACE_END_UTC=2026-12-23T12:00:00Z python3 python/main.py
 ```
 
-## License
-
-MIT — see [LICENSE](LICENSE).
+`DRY_RUN=1` prints intended orders without sending them, `ONCE=1` runs a
+single scan, and `python3 python/main.py --selftest` checks the signal,
+stop, take-profit, trailing exit and 8% sizing maths offline.
